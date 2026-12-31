@@ -52,8 +52,10 @@ function requireOwner(req, res, next) {
 }
 
 // ---- HEALTH CHECK ----
+app.use(express.static(__dirname));
+
 app.get('/', (req, res) => {
-  res.json({ message: 'SB Handmade Jewellers backend is running!' });
+  res.sendFile(path.join(__dirname, 'index.html'));
 });
 
 app.get('/health', (req, res) => {
