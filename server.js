@@ -125,9 +125,10 @@ app.post('/orders', async (req, res) => {
     date: String(body.date || new Date().toLocaleDateString('en-IN')),
     ts: Number(body.ts || Date.now())
   };
-  const existingIdx = db.orders.findIndex((o) => o.id === item.id);
-  if (existingIdx >= 0) db.orders[existingIdx] = item;
-  else db.orders.push(item);
+  // Customers can only add orders, never replace one (that would reset its status)
+  const baseId = item.id;
+  for (let n = 2; db.orders.some((o) => o.id === item.id); n++) item.id = `${baseId}-${n}`;
+  db.orders.push(item);
   if (!(await writeDB(db))) return res.status(503).json({ error: 'Could not save. Please try again.' });
   res.status(201).json({ ok: true, order: item });
 });
