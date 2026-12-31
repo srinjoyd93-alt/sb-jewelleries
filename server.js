@@ -16,7 +16,7 @@ app.use(cors({
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']
 }));
 app.use(express.json());
-
+app.use(express.static(path.join(__dirname, 'public')));
 // Helper: load & save local database file (data.json)
 const DEFAULT_DATA = {
   products: [],
