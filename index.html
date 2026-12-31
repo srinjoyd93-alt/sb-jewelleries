@@ -2022,6 +2022,7 @@ awsOwnerToken: ''
       const o = obOrders.find(x => x.id === sel.dataset.ost);
       if (!o) return;
       o.status = sel.value;
+      if (window.__sbSaveStatus) window.__sbSaveStatus(o.id, o.status);
       logActivity('order', 'Order status updated', `${o.id} marked ${o.status}`);
       persistAll();
       toast(`${o.id} → ${o.status}`);
@@ -2070,6 +2071,7 @@ awsOwnerToken: ''
       </div>`, body => {
       $('#mOrdSave', body).onclick = () => {
         o.status = $('#mOrdStatus', body).value;
+        if (window.__sbSaveStatus) window.__sbSaveStatus(o.id, o.status);
         logActivity('order', 'Order status updated', `${o.id} marked ${o.status}`);
         persistAll();
         closeObModal();
@@ -2940,7 +2942,8 @@ awsOwnerToken: ''
       if (Array.isArray(prods) && prods.length) { PRODUCTS = prods; store.set('sb-products', PRODUCTS); renderGrid(); }
       if (obAuth) {
         const ords = await awsCall('/admin/orders', 'GET', null, true);
-        if (Array.isArray(ords)) { obOrders = ords; store.set('sb-orders', obOrders); }
+        if (!Array.isArray(ords)) throw new Error('Orders not loaded'); // wrong token or server asleep
+        obOrders = ords; store.set('sb-orders', obOrders);
         const custs = await awsCall('/admin/customers', 'GET', null, true);
         if (Array.isArray(custs)) { obCustomers = custs; store.set('sb-customers', obCustomers); }
       }
@@ -2970,6 +2973,25 @@ awsOwnerToken: ''
     _origRegCust(name, email, phone);
     awsCall('/customers', 'POST', { name, email, phone, joined: new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) }, false);
   };
+
+  // Owner changes to order status are saved on the server
+  window.__sbSaveStatus = async (id, status) => {
+    const ok = await awsCall('/admin/orders/' + encodeURIComponent(id), 'PATCH', { status }, true);
+    if (!ok) toast('Status not saved. Please try again.');
+  };
+
+  // Owner dashboard loads new orders by itself (every 20 seconds)
+  let autoBusy = false;
+  async function autoLoadOrders() {
+    if (autoBusy || !obAuth || document.hidden || !$('#ownerApp').classList.contains('open') || !obSettings.awsOwnerToken) return;
+    autoBusy = true;
+    const before = JSON.stringify(obOrders);
+    await window.__sbPullFromAws(false);
+    autoBusy = false;
+    if (JSON.stringify(obOrders) !== before && (obTab === 'dashboard' || obTab === 'orders') && !$('#obModal').classList.contains('open')) renderOB();
+  }
+  setInterval(autoLoadOrders, 20000);
+  setTimeout(autoLoadOrders, 1500);
 
   /* ---------- boot ---------- */
   renderGrid(); renderCollage(); updateBadges(); renderCart(); renderWish(); syncUser();
