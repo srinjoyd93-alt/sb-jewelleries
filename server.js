@@ -3,7 +3,6 @@ const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const bcrypt = require('bcrypt');
 require('dotenv').config();
 
 const app = express();
@@ -11,15 +10,8 @@ const PORT = process.env.PORT || 3000;
 const OWNER_TOKEN = process.env.OWNER_API_TOKEN || 'sbj_9kL4mP7xQ2vR8nW5tY3zB6cF';
 const DATA_FILE = path.join(__dirname, 'data.json');
 
-// CHANGED: Exact 10-character alphanumeric password rule
-const PASSWORD_10_ALPHANUM = /^[A-Za-z0-9]{10}$/;
-const BCRYPT_ROUNDS = 12;
-const SESSION_COOKIE = 'sb_session';
-const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7;
-
 app.use(cors({
   origin: process.env.ALLOWED_ORIGIN || '*',
-  credentials: true, // CHANGED: required for browser session cookies
   allowedHeaders: ['Content-Type', 'Authorization', 'x-owner-token'],
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']
 }));
@@ -32,27 +24,18 @@ const DEFAULT_DATA = {
   customers: [],
   subscribers: [],
   coupons: [],
-  users: [],      // CHANGED: { email, passwordHash, role, createdAt }
-  sessions: [],   // CHANGED: { token, email, role, expiresAt }
   settings: { key: 'store' }
 };
 
 function readDB() {
   if (!fs.existsSync(DATA_FILE)) {
-    const initial = structuredClone(DEFAULT_DATA);
-    fs.writeFileSync(DATA_FILE, JSON.stringify(initial, null, 2));
-    return initial;
+    fs.writeFileSync(DATA_FILE, JSON.stringify(DEFAULT_DATA, null, 2));
+    return { ...DEFAULT_DATA };
   }
   try {
-    const parsed = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
-    return {
-      ...structuredClone(DEFAULT_DATA),
-      ...parsed,
-      users: Array.isArray(parsed.users) ? parsed.users : [],
-      sessions: Array.isArray(parsed.sessions) ? parsed.sessions : []
-    };
+    return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
   } catch {
-    return structuredClone(DEFAULT_DATA);
+    return { ...DEFAULT_DATA };
   }
 }
 
@@ -60,156 +43,14 @@ function writeDB(data) {
   fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
 }
 
-function normalizeEmail(email = '') {
-  return String(email).trim().toLowerCase();
-}
-
-function parseCookies(req) {
-  const header = req.headers.cookie || '';
-  return header.split(';').reduce((acc, part) => {
-    const idx = part.indexOf('=');
-    if (idx > 0) {
-      acc[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
-    }
-    return acc;
-  }, {});
-}
-
-function getSessionUser(req, db) {
-  const token = parseCookies(req)[SESSION_COOKIE];
-  if (!token) return null;
-  const now = Date.now();
-  const active = db.sessions.filter((s) => Number(s.expiresAt || 0) > now);
-  if (active.length !== db.sessions.length) {
-    db.sessions = active;
-    writeDB(db);
-  }
-  return active.find((s) => s.token === token) || null;
-}
-
-function setSessionCookie(res, token) {
-  const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.RENDER);
-  res.cookie(SESSION_COOKIE, token, {
-    httpOnly: true,
-    secure: isProd,
-    sameSite: isProd ? 'none' : 'lax',
-    maxAge: SESSION_TTL_MS,
-    path: '/'
-  });
-}
-
-// Helper: owner auth middleware (supports session cookie OR legacy x-owner-token)
+// Helper: owner auth middleware
 function requireOwner(req, res, next) {
   const tok = req.headers['x-owner-token'] || '';
-  if (OWNER_TOKEN && tok === OWNER_TOKEN) {
-    return next();
+  if (!OWNER_TOKEN || tok !== OWNER_TOKEN) {
+    return res.status(401).json({ error: 'Unauthorized: valid owner token required' });
   }
-  const db = readDB();
-  const session = getSessionUser(req, db);
-  if (session && session.role === 'owner') {
-    req.user = session;
-    return next();
-  }
-  return res.status(401).json({ error: 'Unauthorized: valid owner session or token required' });
+  next();
 }
-
-// ---- AUTH ROUTES (10-CHAR ALPHANUMERIC PASSWORD) ----
-app.post('/api/auth/register', async (req, res) => {
-  const email = normalizeEmail(req.body?.email);
-  const password = String(req.body?.password || '');
-
-  if (!email || !PASSWORD_10_ALPHANUM.test(password)) {
-    return res.status(400).json({
-      error: 'Email is required and password must be exactly 10 alphanumeric characters (A-Z, a-z, 0-9).'
-    });
-  }
-
-  const db = readDB();
-  if (db.users.some((u) => u.email === email)) {
-    return res.status(409).json({ error: 'Account already exists for this email.' });
-  }
-
-  const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
-  const role = db.users.length === 0 ? 'owner' : 'customer';
-  const user = { email, passwordHash, role, createdAt: new Date().toISOString() };
-  db.users.push(user);
-
-  const token = crypto.randomBytes(32).toString('hex');
-  db.sessions.push({ token, email, role, expiresAt: Date.now() + SESSION_TTL_MS });
-  writeDB(db);
-
-  setSessionCookie(res, token);
-  return res.status(201).json({ ok: true, email, role });
-});
-
-app.post('/api/auth/login', async (req, res) => {
-  const email = normalizeEmail(req.body?.email);
-  const password = String(req.body?.password || '');
-
-  if (!email || !PASSWORD_10_ALPHANUM.test(password)) {
-    return res.status(400).json({
-      error: 'Email is required and password must be exactly 10 alphanumeric characters (A-Z, a-z, 0-9).'
-    });
-  }
-
-  const db = readDB();
-  const user = db.users.find((u) => u.email === email);
-  if (!user || !user.passwordHash) {
-    return res.status(401).json({ error: 'Invalid email or password.' });
-  }
-
-  const ok = await bcrypt.compare(password, user.passwordHash);
-  if (!ok) {
-    return res.status(401).json({ error: 'Invalid email or password.' });
-  }
-
-  const token = crypto.randomBytes(32).toString('hex');
-  db.sessions.push({ token, email: user.email, role: user.role, expiresAt: Date.now() + SESSION_TTL_MS });
-  writeDB(db);
-
-  setSessionCookie(res, token);
-  return res.json({ ok: true, email: user.email, role: user.role });
-});
-
-app.post('/api/auth/set-password', async (req, res) => {
-  const email = normalizeEmail(req.body?.email);
-  const password = String(req.body?.password || '');
-
-  if (!email || !PASSWORD_10_ALPHANUM.test(password)) {
-    return res.status(400).json({
-      error: 'Password must be exactly 10 alphanumeric characters (A-Z, a-z, 0-9).'
-    });
-  }
-
-  const db = readDB();
-  const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
-  const idx = db.users.findIndex((u) => u.email === email);
-  if (idx >= 0) {
-    db.users[idx].passwordHash = passwordHash;
-  } else {
-    db.users.push({ email, passwordHash, role: 'customer', createdAt: new Date().toISOString() });
-  }
-  writeDB(db);
-  return res.json({ ok: true, message: '10-character alphanumeric password saved.' });
-});
-
-app.post('/api/auth/logout', (req, res) => {
-  const token = parseCookies(req)[SESSION_COOKIE];
-  if (token) {
-    const db = readDB();
-    db.sessions = db.sessions.filter((s) => s.token !== token);
-    writeDB(db);
-  }
-  res.clearCookie(SESSION_COOKIE, { path: '/' });
-  return res.json({ ok: true });
-});
-
-app.get('/api/auth/me', (req, res) => {
-  const db = readDB();
-  const session = getSessionUser(req, db);
-  if (!session) return res.status(401).json({ authenticated: false });
-  return res.json({ authenticated: true, email: session.email, role: session.role });
-});
 
 // ---- HEALTH CHECK ----
 app.get('/', (req, res) => {
@@ -236,7 +77,7 @@ app.post('/orders', (req, res) => {
   const item = {
     id: String(body.id),
     customer: String(body.customer),
-    email: normalizeEmail(body.email || ''),
+    email: String(body.email || ''),
     phone: String(body.phone || ''),
     address: String(body.address || ''),
     items: Array.isArray(body.items) ? body.items : [],
@@ -259,7 +100,7 @@ app.post('/customers', (req, res) => {
   if (!body.email) return res.status(400).json({ error: 'Email required' });
   const db = readDB();
   const item = {
-    email: normalizeEmail(body.email),
+    email: String(body.email).toLowerCase(),
     name: String(body.name || ''),
     phone: String(body.phone || ''),
     joined: String(body.joined || new Date().toLocaleDateString('en-IN'))
@@ -275,7 +116,7 @@ app.post('/subscribers', (req, res) => {
   const body = req.body || {};
   if (!body.email) return res.status(400).json({ error: 'Email required' });
   const db = readDB();
-  const email = normalizeEmail(body.email);
+  const email = String(body.email).toLowerCase();
   const item = { email, date: new Date().toLocaleDateString('en-IN') };
   const idx = db.subscribers.findIndex((s) => s.email === email);
   if (idx >= 0) db.subscribers[idx] = item;
@@ -284,7 +125,58 @@ app.post('/subscribers', (req, res) => {
   res.status(201).json({ ok: true });
 });
 
-// ---- OWNER-ONLY ROUTES ----
+// ---- CUSTOMER EMAIL SIGN-IN ----
+// Letters and numbers only, at least one of each, 8 or more characters
+const PASSWORD_RULE = /^(?=.*[A-Za-z])(?=.*\d)[A-Za-z\d]{8,64}$/;
+const hashPassword = (password, salt) => crypto.scryptSync(password, salt, 64).toString('hex');
+
+// Block an email + address for 15 minutes after 5 wrong passwords
+const failedLogins = new Map();
+
+app.post('/auth/signup', (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const password = String(req.body?.password || '');
+  const name = String(req.body?.name || '').trim() || email.split('@')[0];
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+    return res.status(400).json({ error: 'Enter a valid email address.' });
+  }
+  if (!PASSWORD_RULE.test(password)) {
+    return res.status(400).json({ error: 'Password needs 8 or more letters and numbers, with at least one of each.' });
+  }
+  const db = readDB();
+  const users = db.users || [];
+  if (users.some((u) => u.email === email)) {
+    return res.status(409).json({ error: 'This email already has an account. Please sign in.' });
+  }
+  const salt = crypto.randomBytes(16).toString('hex');
+  db.users = [...users, { email, name, salt, hash: hashPassword(password, salt) }];
+  writeDB(db);
+  res.status(201).json({ ok: true, user: { email, name } });
+});
+
+app.post('/auth/login', (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const password = String(req.body?.password || '').slice(0, 64);
+  const key = `${req.ip}|${email}`;
+  const fail = failedLogins.get(key);
+  if (fail && fail.count >= 5 && Date.now() - fail.at < 15 * 60 * 1000) {
+    return res.status(429).json({ error: 'Too many attempts. Try again in 15 minutes.' });
+  }
+  const user = (readDB().users || []).find((u) => u.email === email);
+  const ok = user && crypto.timingSafeEqual(
+    Buffer.from(user.hash, 'hex'),
+    Buffer.from(hashPassword(password, user.salt), 'hex')
+  );
+  if (!ok) {
+    const count = fail && Date.now() - fail.at < 15 * 60 * 1000 ? fail.count + 1 : 1;
+    failedLogins.set(key, { count, at: Date.now() });
+    return res.status(401).json({ error: 'Incorrect email or password.' });
+  }
+  failedLogins.delete(key);
+  res.json({ ok: true, user: { email: user.email, name: user.name } });
+});
+
+// ---- OWNER-ONLY ROUTES (x-owner-token required) ----
 app.get('/admin/orders', requireOwner, (req, res) => {
   const db = readDB();
   const sorted = [...db.orders].sort((a, b) => Number(b.ts || 0) - Number(a.ts || 0));
