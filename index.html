@@ -1359,7 +1359,7 @@ form.fields{display:grid;gap:10px}
     const d = $('#vDone');
     d.innerHTML = '<h3>Thank you</h3><p></p><p></p><button type="button" class="solid" data-shopnow style="margin-top:14px">Keep browsing</button>';
     const ps = $$('p', d);
-    ps[0].textContent = `${n}, your demo order ${num} is placed.`;
+    ps[0].textContent = `${n}, your order ${num} is placed.`;
     ps[1].textContent = `${rows.reduce((a, r) => a + r.q, 0)} item(s), ${inr(total)}, ${pay}${(pay === 'UPI' || pay === 'Google Pay') ? ' (' + ((window.__sbGetUpiId && window.__sbGetUpiId()) || 'shirinchakraborty06@okaxis') + (utr ? ', UTR: ' + utr : '') + ')' : ''}.`;
     if ($('#kutr')) $('#kutr').value = '';
     cart = {}; saveCart(); updateBadges(); cartView('done');
