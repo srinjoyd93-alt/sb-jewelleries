@@ -16,7 +16,7 @@ app.use(cors({
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']
 }));
 app.use(express.json());
-app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
+
 // Helper: load & save local database file (data.json)
 const DEFAULT_DATA = {
   products: [],
@@ -27,7 +27,16 @@ const DEFAULT_DATA = {
   settings: { key: 'store' }
 };
 
-function readDB() {
+// With DATABASE_URL set, data is kept in Postgres. Without it, data.json is used.
+const pool = process.env.DATABASE_URL
+  ? new (require('pg').Pool)({ connectionString: process.env.DATABASE_URL })
+  : null;
+if (pool) pool.on('error', (err) => console.error('Database connection error:', err.message));
+
+let cache = null; // copy of the database row
+let saving = Promise.resolve();
+
+function readFileDB() {
   if (!fs.existsSync(DATA_FILE)) {
     fs.writeFileSync(DATA_FILE, JSON.stringify(DEFAULT_DATA, null, 2));
     return { ...DEFAULT_DATA };
@@ -39,8 +48,33 @@ function readDB() {
   }
 }
 
+function readDB() {
+  return pool ? structuredClone(cache) : readFileDB();
+}
+
+// Returns true once the data is safely saved
 function writeDB(data) {
-  fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
+  if (!pool) {
+    fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
+    return Promise.resolve(true);
+  }
+  cache = structuredClone(data);
+  const result = saving.then(() =>
+    pool.query('UPDATE store SET data = $1 WHERE id = 1', [JSON.stringify(cache)])
+  ).then(() => true, (err) => {
+    console.error('Save failed:', err.message);
+    return false;
+  });
+  saving = result;
+  return result;
+}
+
+async function startDB() {
+  if (!pool) return console.log('No DATABASE_URL: saving to data.json (temporary on Render free)');
+  await pool.query('CREATE TABLE IF NOT EXISTS store (id int PRIMARY KEY, data jsonb NOT NULL)');
+  await pool.query('INSERT INTO store (id, data) VALUES (1, $1) ON CONFLICT (id) DO NOTHING', [JSON.stringify(readFileDB())]);
+  cache = (await pool.query('SELECT data FROM store WHERE id = 1')).rows[0].data;
+  console.log('Connected to database');
 }
 
 // Helper: owner auth middleware
@@ -51,6 +85,9 @@ function requireOwner(req, res, next) {
   }
   next();
 }
+
+// ---- SHOP PAGE (serves index.html) ----
+app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
 
 // ---- HEALTH CHECK ----
 app.get('/', (req, res) => {
@@ -68,7 +105,7 @@ app.get('/products', (req, res) => {
   res.json(sorted);
 });
 
-app.post('/orders', (req, res) => {
+app.post('/orders', async (req, res) => {
   const body = req.body || {};
   if (!body.id || !body.customer || !body.amount) {
     return res.status(400).json({ error: 'Missing required order fields' });
@@ -91,11 +128,11 @@ app.post('/orders', (req, res) => {
   const existingIdx = db.orders.findIndex((o) => o.id === item.id);
   if (existingIdx >= 0) db.orders[existingIdx] = item;
   else db.orders.push(item);
-  writeDB(db);
+  if (!(await writeDB(db))) return res.status(503).json({ error: 'Could not save. Please try again.' });
   res.status(201).json({ ok: true, order: item });
 });
 
-app.post('/customers', (req, res) => {
+app.post('/customers', async (req, res) => {
   const body = req.body || {};
   if (!body.email) return res.status(400).json({ error: 'Email required' });
   const db = readDB();
@@ -108,11 +145,11 @@ app.post('/customers', (req, res) => {
   const idx = db.customers.findIndex((c) => c.email === item.email);
   if (idx >= 0) db.customers[idx] = item;
   else db.customers.push(item);
-  writeDB(db);
+  if (!(await writeDB(db))) return res.status(503).json({ error: 'Could not save. Please try again.' });
   res.status(201).json({ ok: true, customer: item });
 });
 
-app.post('/subscribers', (req, res) => {
+app.post('/subscribers', async (req, res) => {
   const body = req.body || {};
   if (!body.email) return res.status(400).json({ error: 'Email required' });
   const db = readDB();
@@ -121,7 +158,7 @@ app.post('/subscribers', (req, res) => {
   const idx = db.subscribers.findIndex((s) => s.email === email);
   if (idx >= 0) db.subscribers[idx] = item;
   else db.subscribers.push(item);
-  writeDB(db);
+  if (!(await writeDB(db))) return res.status(503).json({ error: 'Could not save. Please try again.' });
   res.status(201).json({ ok: true });
 });
 
@@ -133,7 +170,7 @@ const hashPassword = (password, salt) => crypto.scryptSync(password, salt, 64).t
 // Block an email + address for 15 minutes after 5 wrong passwords
 const failedLogins = new Map();
 
-app.post('/auth/signup', (req, res) => {
+app.post('/auth/signup', async (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase();
   const password = String(req.body?.password || '');
   const name = String(req.body?.name || '').trim() || email.split('@')[0];
@@ -150,7 +187,7 @@ app.post('/auth/signup', (req, res) => {
   }
   const salt = crypto.randomBytes(16).toString('hex');
   db.users = [...users, { email, name, salt, hash: hashPassword(password, salt) }];
-  writeDB(db);
+  if (!(await writeDB(db))) return res.status(503).json({ error: 'Could not save. Please try again.' });
   res.status(201).json({ ok: true, user: { email, name } });
 });
 
@@ -183,14 +220,14 @@ app.get('/admin/orders', requireOwner, (req, res) => {
   res.json(sorted);
 });
 
-app.patch('/admin/orders/:id', requireOwner, (req, res) => {
+app.patch('/admin/orders/:id', requireOwner, async (req, res) => {
   const id = decodeURIComponent(req.params.id);
   const status = String(req.body?.status || 'Processing');
   const db = readDB();
   const order = db.orders.find((o) => o.id === id);
   if (!order) return res.status(404).json({ error: 'Order not found' });
   order.status = status;
-  writeDB(db);
+  if (!(await writeDB(db))) return res.status(503).json({ error: 'Could not save. Please try again.' });
   res.json({ ok: true, id, status });
 });
 
@@ -204,7 +241,7 @@ app.get('/admin/subscribers', requireOwner, (req, res) => {
   res.json(db.subscribers);
 });
 
-app.post('/admin/products', requireOwner, (req, res) => {
+app.post('/admin/products', requireOwner, async (req, res) => {
   const body = req.body || {};
   const db = readDB();
   const item = {
@@ -217,22 +254,22 @@ app.post('/admin/products', requireOwner, (req, res) => {
   const idx = db.products.findIndex((p) => Number(p.id) === item.id);
   if (idx >= 0) db.products[idx] = item;
   else db.products.push(item);
-  writeDB(db);
+  if (!(await writeDB(db))) return res.status(503).json({ error: 'Could not save. Please try again.' });
   res.status(201).json({ ok: true, product: item });
 });
 
-app.delete('/admin/products/:id', requireOwner, (req, res) => {
+app.delete('/admin/products/:id', requireOwner, async (req, res) => {
   const id = Number(req.params.id);
   const db = readDB();
   db.products = db.products.filter((p) => Number(p.id) !== id);
-  writeDB(db);
+  if (!(await writeDB(db))) return res.status(503).json({ error: 'Could not save. Please try again.' });
   res.json({ ok: true, id });
 });
 
-app.put('/admin/settings', requireOwner, (req, res) => {
+app.put('/admin/settings', requireOwner, async (req, res) => {
   const db = readDB();
   db.settings = { key: 'store', ...(req.body || {}) };
-  writeDB(db);
+  if (!(await writeDB(db))) return res.status(503).json({ error: 'Could not save. Please try again.' });
   res.json({ ok: true });
 });
 
@@ -246,6 +283,11 @@ app.use((req, res) => {
   res.status(404).json({ error: 'Route not found' });
 });
 
-app.listen(PORT, () => {
-  console.log(`Server running at http://localhost:${PORT}`);
+startDB().then(() => {
+  app.listen(PORT, () => {
+    console.log(`Server running at http://localhost:${PORT}`);
+  });
+}).catch((err) => {
+  console.error('Could not connect to the database:', err.message);
+  process.exit(1);
 });
