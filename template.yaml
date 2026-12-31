@@ -1,0 +1,102 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: SB Handmade Jewellers - Serverless DynamoDB + Lambda HTTP API
+
+Parameters:
+  OwnerApiToken:
+    Type: String
+    NoEcho: true
+    Description: Secret token required in x-owner-token header for /admin/* routes
+
+Resources:
+  SbApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: ['*']
+        AllowHeaders: ['Content-Type', 'Authorization', 'x-owner-token']
+        AllowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']
+
+  ProductsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: sb-products
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: N }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: sb-orders
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+
+  CustomersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: sb-customers
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: email, AttributeType: S }]
+      KeySchema: [{ AttributeName: email, KeyType: HASH }]
+
+  SubscribersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: sb-subscribers
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: email, AttributeType: S }]
+      KeySchema: [{ AttributeName: email, KeyType: HASH }]
+
+  CouponsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: sb-coupons
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: code, AttributeType: S }]
+      KeySchema: [{ AttributeName: code, KeyType: HASH }]
+
+  SettingsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: sb-settings
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: key, AttributeType: S }]
+      KeySchema: [{ AttributeName: key, KeyType: HASH }]
+
+  SbFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambda/
+      Handler: index.handler
+      Runtime: nodejs20.x
+      Timeout: 10
+      Environment:
+        Variables:
+          OWNER_API_TOKEN: !Ref OwnerApiToken
+          T_PRODUCTS: !Ref ProductsTable
+          T_ORDERS: !Ref OrdersTable
+          T_CUSTOMERS: !Ref CustomersTable
+          T_SUBSCRIBERS: !Ref SubscribersTable
+          T_COUPONS: !Ref CouponsTable
+          T_SETTINGS: !Ref SettingsTable
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref ProductsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref OrdersTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref CustomersTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref SubscribersTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref CouponsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref SettingsTable }
+      Events:
+        AnyApi:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref SbApi
+            Path: /{proxy+}
+            Method: ANY
+
+Outputs:
+  ApiUrl:
+    Description: Paste this URL into Owner -> Settings -> AWS Database in index.html
+    Value: !Sub "https://${SbApi}.execute-api.${AWS::Region}.amazonaws.com"
